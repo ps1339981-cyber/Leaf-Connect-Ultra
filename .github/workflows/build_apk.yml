@@ -1,0 +1,265 @@
+name: Build LeafConnectUltra APK (Auto-Unzip & Auto-Fix)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Auto-Find & Unzip Uploaded ZIP
+        shell: bash
+        run: |
+          python3 - << 'EOF'
+          import os, glob, zipfile, shutil
+          from pathlib import Path
+
+          zips = sorted(
+              glob.glob("*.zip"),
+              key=lambda p: (0 if "leaf" in p.lower() else 1, -os.path.getmtime(p))
+          )
+
+          search_root = Path(".").resolve()
+          if zips:
+              zip_path = Path(zips[0]).resolve()
+              print(f"Found ZIP: {zip_path.name} ({zip_path.stat().st_size / (1024*1024):.2f} MB)")
+              extract_dir = Path("_extracted_project").resolve()
+              if extract_dir.exists():
+                  shutil.rmtree(extract_dir)
+              extract_dir.mkdir(parents=True, exist_ok=True)
+              with zipfile.ZipFile(zip_path, "r") as zf:
+                  zf.extractall(extract_dir)
+              search_root = extract_dir
+          else:
+              print("No .zip found in root; searching unzipped Android project directly.")
+
+          project_dir = None
+          for marker in ("settings.gradle.kts", "settings.gradle"):
+              found = list(search_root.rglob(marker))
+              if found:
+                  project_dir = found[0].parent
+                  break
+
+          if project_dir is None:
+              for marker in ("app/build.gradle.kts", "app/build.gradle"):
+                  found = list(search_root.rglob(marker))
+                  if found:
+                      project_dir = found[0].parent.parent
+                      break
+
+          if project_dir is None:
+              raise SystemExit("ERROR: Android project root (settings.gradle.kts / app/build.gradle.kts) not found!")
+
+          print(f"Detected Android Project Root: {project_dir}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"PROJECT_DIR={project_dir}\n")
+          EOF
+
+      - name: 3. Auto-Healer (Fix Common Gradle, XML, Manifest & Kotlin Issues)
+        shell: bash
+        run: |
+          python3 - << 'EOF'
+          import os, re
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          root = Path(os.environ["PROJECT_DIR"])
+          fixes = []
+
+          # 1. Remove Windows/local SDK path file if accidentally zipped
+          local_props = root / "local.properties"
+          if local_props.exists():
+              local_props.unlink()
+              fixes.append("Removed stale local.properties")
+
+          # 2. Strip UTF-8 BOM from source, gradle and xml files
+          bom_count = 0
+          for ext in ("*.kt", "*.kts", "*.xml", "*.properties", "*.gradle"):
+              for fp in root.rglob(ext):
+                  try:
+                      raw = fp.read_bytes()
+                      if raw.startswith(b"\xef\xbb\xbf"):
+                          fp.write_bytes(raw[3:])
+                          bom_count += 1
+                  except Exception:
+                      pass
+          if bom_count:
+              fixes.append(f"Stripped UTF-8 BOM from {bom_count} file(s)")
+
+          # 3. Ensure gradle.properties has AndroidX + enough JVM heap
+          gp = root / "gradle.properties"
+          gp_text = gp.read_text(encoding="utf-8", errors="ignore") if gp.exists() else ""
+          required_props = {
+              "android.useAndroidX": "true",
+              "android.nonTransitiveRClass": "true",
+              "org.gradle.jvmargs": "-Xmx3072m -Dfile.encoding=UTF-8",
+          }
+          gp_changed = False
+          for k, v in required_props.items():
+              if k not in gp_text:
+                  gp_text = gp_text.rstrip() + f"\n{k}={v}\n"
+                  gp_changed = True
+          if gp_changed:
+              gp.write_text(gp_text.lstrip("\n"), encoding="utf-8")
+              fixes.append("Updated gradle.properties with AndroidX & JVM memory settings")
+
+          # 4. Ensure settings.gradle.kts exists with repositories
+          settings_kts = root / "settings.gradle.kts"
+          settings_groovy = root / "settings.gradle"
+          if not settings_kts.exists() and not settings_groovy.exists():
+              settings_kts.write_text(
+                  'pluginManagement {\n'
+                  '    repositories {\n'
+                  '        google()\n'
+                  '        mavenCentral()\n'
+                  '        gradlePluginPortal()\n'
+                  '    }\n'
+                  '}\n'
+                  'dependencyResolutionManagement {\n'
+                  '    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n'
+                  '    repositories {\n'
+                  '        google()\n'
+                  '        mavenCentral()\n'
+                  '    }\n'
+                  '}\n'
+                  'rootProject.name = "LeafConnectUltra"\n'
+                  'include(":app")\n',
+                  encoding="utf-8"
+              )
+              fixes.append("Created missing settings.gradle.kts")
+
+          # 5. Audit app/build.gradle.kts (Kotlin 2.0 compose clash + Material theme dependency)
+          root_gradle = root / "build.gradle.kts"
+          app_gradle = root / "app" / "build.gradle.kts"
+          themes_xml = root / "app" / "src" / "main" / "res" / "values" / "themes.xml"
+
+          if app_gradle.exists():
+              ag = app_gradle.read_text(encoding="utf-8", errors="ignore")
+              rg = root_gradle.read_text(encoding="utf-8", errors="ignore") if root_gradle.exists() else ""
+              combined_gradle = rg + "\n" + ag
+              ag_changed = False
+
+              # Fix deprecated kotlinCompilerExtensionVersion when Kotlin 2.0+ Compose plugin is used
+              if "kotlin.plugin.compose" in combined_gradle and "kotlinCompilerExtensionVersion" in ag:
+                  ag = re.sub(
+                      r'^(\s*kotlinCompilerExtensionVersion\s*=.*)$',
+                      r'// Auto-fixed for Kotlin 2.0: \1',
+                      ag,
+                      flags=re.MULTILINE
+                  )
+                  ag_changed = True
+                  fixes.append("Commented deprecated kotlinCompilerExtensionVersion for Kotlin 2.0 Compose")
+
+              # Ensure Material Components dependency if Theme.Material3 is referenced in XML
+              if themes_xml.exists():
+                  t_text = themes_xml.read_text(encoding="utf-8", errors="ignore")
+                  if "Theme.Material3" in t_text and "com.google.android.material:material" not in ag:
+                      ag = re.sub(
+                          r'(dependencies\s*\{)',
+                          r'\1\n    implementation("com.google.android.material:material:1.12.0")',
+                          ag,
+                          count=1
+                      )
+                      ag_changed = True
+                      fixes.append("Added missing com.google.android.material:material dependency")
+
+              if ag_changed:
+                  app_gradle.write_text(ag, encoding="utf-8")
+
+          # 6. Auto-fix missing android:exported in AndroidManifest.xml (Android 12-15+ requirement)
+          manifest = root / "app" / "src" / "main" / "AndroidManifest.xml"
+          if manifest.exists():
+              ANDROID_NS = "http://schemas.android.com/apk/res/android"
+              ET.register_namespace("android", ANDROID_NS)
+              try:
+                  tree = ET.parse(manifest)
+                  mroot = tree.getroot()
+                  app_node = mroot.find("application")
+                  m_changed = False
+                  if app_node is not None:
+                      for tag in ("activity", "activity-alias", "service", "receiver"):
+                          for comp in app_node.findall(tag):
+                              has_filter = comp.find("intent-filter") is not None
+                              exp_key = f"{{{ANDROID_NS}}}exported"
+                              if has_filter and exp_key not in comp.attrib:
+                                  comp.set(exp_key, "true")
+                                  m_changed = True
+                                  fixes.append(f"Added android:exported=true to <{tag}>")
+                  if m_changed:
+                      tree.write(manifest, encoding="utf-8", xml_declaration=True)
+              except ET.ParseError as e:
+                  print(f"WARNING: AndroidManifest.xml parse error: {e}")
+
+          # 7. Validate all XML resources (never delete any user PNG images)
+          res_dir = root / "app" / "src" / "main" / "res"
+          xml_errors = []
+          if res_dir.exists():
+              for xfile in res_dir.rglob("*.xml"):
+                  try:
+                      ET.parse(xfile)
+                  except ET.ParseError as e:
+                      xml_errors.append(f"{xfile.relative_to(root)}: {e}")
+
+          print("=== AUTO-HEALER SUMMARY ===")
+          for fx in fixes:
+              print(" [FIXED]", fx)
+          if not fixes:
+              print(" [OK] No pre-build fixes required.")
+          if xml_errors:
+              print(" [XML ERRORS DETECTED]:")
+              for err in xml_errors:
+                  print("  -", err)
+          else:
+              print(" [OK] All XML resources parsed cleanly.")
+          EOF
+
+      - name: 4. Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 5. Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: 6. Build Debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build_log.txt"
+
+      - name: 7. Collect Final APK
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/apk_output"
+          APK_FILE=$(find "${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug" -name "*.apk" | head -n 1)
+          if [ -z "$APK_FILE" ]; then
+            echo "ERROR: APK file not generated!"
+            exit 1
+          fi
+          cp "$APK_FILE" "$GITHUB_WORKSPACE/apk_output/LeafConnectUltra-debug.apk"
+          ls -lh "$GITHUB_WORKSPACE/apk_output/"
+
+      - name: 8. Upload Ready-to-Install APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LeafConnectUltra-APK
+          path: apk_output/LeafConnectUltra-debug.apk
+          if-no-files-found: error
+
+      - name: 9. Upload Build Log (Only If Build Fails)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Build-Error-Log
+          path: build_log.txt
+          if-no-files-found: ignore
